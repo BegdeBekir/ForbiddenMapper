@@ -20,12 +20,19 @@ public final class AreaTree {
         }
     }
 
+    /** Upper bound on the paths kept for the tree view (the table keeps every row); bounds memory on large projects. */
+    public static final int MAX_ENTRIES = 20_000;
+
     private final Map<String, Entry> entries = new ConcurrentSkipListMap<>();
 
-    public void put(String origin, String path, String kind, int status, boolean finding) {
+    /** Adds or updates a path. Returns false when the tree is full and the path was not added. */
+    public boolean put(String origin, String path, String kind, int status, boolean finding) {
         String p = Paths.normalize(path);
-        entries.merge(origin + p, new Entry(origin, p, kind, status, finding),
+        String key = origin + p;
+        if (!entries.containsKey(key) && entries.size() >= MAX_ENTRIES) return false;
+        entries.merge(key, new Entry(origin, p, kind, status, finding),
                 (old, neu) -> neu.finding || !old.finding ? neu : old);
+        return true;
     }
 
     public void clear() {

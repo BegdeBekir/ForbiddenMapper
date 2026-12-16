@@ -2,7 +2,7 @@
 
 # ForbiddenMapper
 
-**Content discovery behind a 401/403: map what exists under a forbidden path and find the children that are not protected.**
+**Maps what exists behind a 401/403 with an exists-vs-absent oracle and finds the children and routes where access control is not enforced, without mutating a single request.**
 
 [![build](https://github.com/BegdeBekir/ForbiddenMapper/actions/workflows/build.yml/badge.svg)](https://github.com/BegdeBekir/ForbiddenMapper/actions/workflows/build.yml)
 [![release](https://img.shields.io/github/v/release/BegdeBekir/ForbiddenMapper?label=release&color=orange)](https://github.com/BegdeBekir/ForbiddenMapper/releases/latest)
@@ -16,12 +16,14 @@
 
 ---
 
-ForbiddenMapper starts where a **401/403** stops you. Instead of mutating one request to get past the block, it
-**maps the area behind it**: it learns how the application answers random, definitely-absent paths, so it can tell
+ForbiddenMapper is an **access-control mapper**, not a bypass tool. It starts where a **401/403** stops you and
+**maps the area behind it**, without touching the forbidden request: it learns how the application answers random, definitely-absent paths, so it can tell
 **"this path exists but you may not see it"** from **"this path does not exist"**. It then requests a word list of
 children under the forbidden path (`/admin/<word>`), shows the ones that exist as a **tree**, and checks whether each
 one is **also protected**. A child that serves data while its parent is forbidden (`/admin` → 403 but
-`/admin/api/users` → 200) is reported as **access control enforced on the parent but not on a child**.
+`/admin/api/users` → 200) is reported as **access control enforced on the parent but not on a child**. Every request
+is an ordinary GET of an ordinary path with your own session: no `..;/`, no encodings, no override headers, no method
+or protocol tricks.
 
 ## Features
 
@@ -31,11 +33,13 @@ one is **also protected**. A child that serves data while its parent is forbidde
 - **Alternate routes**: for each protected child, the API path under the UI path and the UI path under an API prefix (`/admin/settings` → `/api/admin/settings`) are checked for the same gap (Medium, tentative).
 - **Precision guards**: catch-all/SPA areas (every path answers the same 200 page) are recognised as **SOFT-404**; areas that answer 403 for any path are **UNDETERMINED** instead of guessed; 200 "access denied" pages count as protected; login pages, static files and health probes are not reported.
 - **Tree view** of every mapped area, results table with full evidence, Burp scanner issues, HTML / Markdown report export, results and tree saved in the project.
-- **Safe by default**: runs only on an explicit context-menu action, GET only, in-scope only, request delay and a per-map request budget, Stop button.
+- **Optional active scan check** (Professional, off by default): when Burp's scanner audits a GET that answers 401/403, the same engine maps one level below it with its own small request budget and returns the confirmed gaps to Burp as scanner issues; each area is mapped once per session.
+- **Settings validated as you type**: custom words that will be skipped (dot segments, encodings, `;` parameters, URLs) and an empty word list are shown in red under the settings and repeated on the mapping row; a map stopped by its budget is shown next to the counters; failed requests are counted in the tab and logged.
+- **Safe by default**: runs only on an explicit context-menu action (or the opt-in scan check), GET only, in-scope only, request delay and a per-map request budget, Stop button. No request mutation of any kind.
 
 ## Compared with similar extensions
 
-403 Bypasser, 403 Bypasser+ and URL Fuzzer 401/403 Bypass take **one** forbidden request and mutate it (`..;/`, `%2e`, case changes, `X-Original-URL`, method swaps, HTTP/1.0) hoping that one variant slips past the block. ForbiddenMapper does not mutate requests at all. It answers different questions:
+ForbiddenMapper maps what exists **behind** a 401/403 and checks that access control is enforced consistently below it. 403 Bypasser, 403 Bypasser+, URL Fuzzer - 401/403 Bypass and the 403 module of Agartha do something else: they take **one** forbidden request and mutate it (`..;/`, `%2e`, case changes, `X-Original-URL`, method swaps, HTTP/1.0) hoping that one variant of the **same** path slips past the block. ForbiddenMapper never mutates a request and never retries the forbidden path in another form. It answers different questions:
 
 - **What exists behind the 403?** An exists-vs-absent oracle built from random sibling paths tells protected-but-present paths from absent ones, and recognises catch-all (soft-404) and blanket-403 areas instead of reporting noise.
 - **Is enforcement consistent?** It maps the sub-tree of the forbidden area and reports the children (and alternate API/UI routes) that serve content while their parent is protected, which bypass tools never request because they never leave the original path.
@@ -78,17 +82,19 @@ one is **also protected**. A child that serves data while its parent is forbidde
 3. Watch the **tree** on the left fill with the paths that exist. Red rows are confirmed enforcement gaps; yellow rows are protected children; open a row to see the probe, the confirmation, the protected parent and the absent siblings.
 4. To check one path only, right-click it → **ForbiddenMapper: classify this path (exists / absent)**.
 5. Add your own words (or **Load word file…**) for application-specific names, raise **Levels to map** to recurse into discovered directories, and set a delay / budget for production targets.
+6. Optional (Professional): tick **Also map 401/403 responses during active scans**; Burp's scanner then maps one level below every 401/403 GET it audits, within the scan budget, and lists the gaps with the other scanner issues.
 
 ## Settings
 
-- **Custom words** — extra children to look for, one per line; multi-segment words such as `api/v3/users` are allowed; `..`, queries and URLs are ignored.
+- **Custom words** — extra children to look for, one per line; multi-segment words such as `api/v3/users` are allowed; lines with `..` / `.` segments, `;`, `%`-encodings, queries or URLs are skipped and listed in red under the settings.
 - **Use the built-in admin/API list** — about 130 common admin, API and framework paths.
 - **List only paths that exist** — hide NOT-FOUND / SOFT-404 / UNDETERMINED rows (they are still counted).
 - **Check alternate routes of protected children** — the API-under-UI and UI-under-API routes of each protected child.
 - **Report confirmed gaps as Burp issues**, **Only in-scope targets**.
 - **Delay between requests (ms)**, **Request budget per map** (default 800), **Levels to map below the base** (1–3).
+- **Also map 401/403 responses during active scans** (off by default) and **Request budget per area in active scans** (default 200, 30–1000; one level, each area once per session).
 
-Scanner issues need Burp Suite Professional; mapping, the tree, the table and report export work in Community.
+Scanner issues and the active scan check need Burp Suite Professional; mapping, the tree, the table and report export work in Community.
 
 Settings are stored with Burp's extension preferences and survive restarts.
 
@@ -164,18 +170,18 @@ build.sh / build.ps1                         one-command build without Maven
 | [WriteProof](https://github.com/BegdeBekir/WriteProof) | Verify broken access control on writes (POST/PUT/PATCH/DELETE) by reading the resource back |
 | [SessionLifecycle](https://github.com/BegdeBekir/SessionLifecycle) | Verify sessions/tokens die on logout, password change, expiry, fixation and refresh reuse |
 | [ScopeMatrix](https://github.com/BegdeBekir/ScopeMatrix) | Test if an API enforces OAuth token scope, audience, client and expiry (token × endpoint) |
-| **ForbiddenMapper** (this one) | Map the content behind a 401/403 and find children where access control is not enforced |
-| [InputTrail](https://github.com/BegdeBekir/InputTrail) | Map where an input resurfaces across the app: stored XSS and CSV injection sinks |
+| **ForbiddenMapper** (this one) | Map what exists behind a 401/403 and find children where access control is missing |
+| [InputTrail](https://github.com/BegdeBekir/InputTrail) | Second-order sink mapper: where stored input resurfaces, for stored XSS and CSV injection |
 | [TemplateTrap](https://github.com/BegdeBekir/TemplateTrap) | SSTI detection and template-engine fingerprinting |
 | [SSRF-Pivot](https://github.com/BegdeBekir/SSRF-Pivot) | Map what a confirmed SSRF can reach and test whether its URL filter is consistent |
-| [PropertyScope](https://github.com/BegdeBekir/PropertyScope) | Find over-exposed and mass-assignable JSON object properties (OWASP API3:2023) |
+| [PropertyScope](https://github.com/BegdeBekir/PropertyScope) | Mass assignment proven by read-back; data exposure judged against the app's client code |
 | [ResetPoison](https://github.com/BegdeBekir/ResetPoison) | Prove password-reset link poisoning with Burp Collaborator, one host input at a time |
 | [CacheKey-Mapper](https://github.com/BegdeBekir/CacheKey-Mapper) | Map what a web cache keys on: params, query, path case, slash, Host port, headers, TTL |
 | [RaceForge](https://github.com/BegdeBekir/RaceForge) | Find race candidates, confirm races by state read-back, test attempt-limit bypass races |
 | [GraphQL-AccessMatrix](https://github.com/BegdeBekir/GraphQL-AccessMatrix) | Role-based access-control matrix for GraphQL operations, fields and Relay objects |
 | [ChunkHunter](https://github.com/BegdeBekir/ChunkHunter) | Find and read the SPA JavaScript chunks your browser never loaded (webpack, Vite, Next.js) |
 | [TakeoverWatch](https://github.com/BegdeBekir/TakeoverWatch) | Subdomain takeover detection (CNAME + fingerprints) |
-| [UploadExposure](https://github.com/BegdeBekir/UploadExposure) | Audit stored uploads: access control, predictable names, headers, EXIF, signed URLs |
+| [UploadExposure](https://github.com/BegdeBekir/UploadExposure) | Audit the stored upload: who can read it, guessable names, serving headers, signed URLs |
 
 ## Legal disclaimer
 

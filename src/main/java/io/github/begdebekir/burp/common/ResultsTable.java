@@ -75,7 +75,8 @@ public class ResultsTable extends JPanel {
     private static final class Model extends AbstractTableModel {
         final String[] cols;
         final Class<?>[] types;
-        final List<Row> rows = new ArrayList<>();
+        /** Written only on the EDT; synchronized so worker threads can take consistent snapshots. */
+        final List<Row> rows = java.util.Collections.synchronizedList(new ArrayList<>());
 
         Model(String[] cols, Class<?>[] types) {
             this.cols = cols;
@@ -215,6 +216,7 @@ public class ResultsTable extends JPanel {
             });
         } catch (Throwable t) {
             store = null; // e.g. a temporary project without extension data
+            api.logging().logToOutput("Results will not be saved in this project (" + t + "); export a report to keep them.");
         }
     }
 
@@ -227,8 +229,35 @@ public class ResultsTable extends JPanel {
         saveTimer.restart();
     }
 
-    /** Writes the rows to the project file now (normally done automatically 1.5 s after the last change). */
+    /**
+     * Writes the rows to the project file now (normally done automatically 1.5 s after the last change).
+     * <p>
+     * Rows are appended on the Swing event thread, so when called from any other thread (for example Burp's unload
+     * thread) the save runs on the event thread, after every row addition queued before it. A bounded wait keeps an
+     * unresponsive event thread from blocking unload; in that case the save falls back to a synchronized snapshot.
+     */
     public void saveNow() {
+        if (SwingUtilities.isEventDispatchThread()) {
+            saveSnapshot();
+            return;
+        }
+        java.util.concurrent.FutureTask<Void> task = new java.util.concurrent.FutureTask<>(this::saveSnapshot, null);
+        SwingUtilities.invokeLater(task);
+        try {
+            task.get(10, java.util.concurrent.TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            api.logging().logToError("Saving results was interrupted; saving the current snapshot instead.");
+            saveSnapshot();
+        } catch (java.util.concurrent.TimeoutException e) {
+            api.logging().logToError("The Swing event thread did not respond within 10 s; saving the current snapshot of the results instead.");
+            saveSnapshot();
+        } catch (java.util.concurrent.ExecutionException e) {
+            api.logging().logToError("Could not save results to the project: " + e.getCause(), e.getCause());
+        }
+    }
+
+    private void saveSnapshot() {
         burp.api.montoya.persistence.PersistedObject root = store;
         if (root == null) return;
         try {
@@ -251,7 +280,7 @@ public class ResultsTable extends JPanel {
             o.setHttpRequestResponseList("messages", msgs);
             root.setChildObject(storeKey, o);
         } catch (Throwable t) {
-            try { api.logging().logToError("Could not save results to the project: " + t); } catch (Throwable ignored) { }
+            try { api.logging().logToError("Could not save results to the project: " + t, t); } catch (Throwable ignored) { }
         }
     }
 
@@ -473,8 +502,11 @@ public class ResultsTable extends JPanel {
         });
     }
 
+    /** A snapshot of the rows; safe to call from any thread. */
     public List<Row> rows() {
-        return new ArrayList<>(model.rows);
+        synchronized (model.rows) {
+            return new ArrayList<>(model.rows);
+        }
     }
 
     public int rowCount() {

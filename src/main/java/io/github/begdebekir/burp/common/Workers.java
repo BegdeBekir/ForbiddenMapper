@@ -11,6 +11,7 @@ public final class Workers {
     private Workers() {}
 
     public static ExecutorService pool(MontoyaApi api, String name, int threads) {
+        Net.logTo(api);
         AtomicInteger n = new AtomicInteger();
         ExecutorService ex = Executors.newFixedThreadPool(threads, r -> {
             Thread t = new Thread(r, name + "-" + n.incrementAndGet());

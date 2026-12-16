@@ -72,25 +72,58 @@ public final class Paths {
 
     /**
      * Parses a word list: one word per line, blank lines and {@code #} comments ignored, a leading slash removed.
-     * Words with whitespace, a scheme, a query, or {@code ..} / {@code .} segments are skipped: ForbiddenMapper maps
-     * content, it does not try path-normalisation tricks. Order is kept, duplicates removed.
+     * Words with whitespace, a scheme, a query, a {@code ;} path parameter, percent-encoding, or {@code ..} / {@code .}
+     * segments are skipped: ForbiddenMapper maps content, it never sends path-normalisation or encoding tricks. Order is kept, duplicates removed.
      */
     public static List<String> parseWords(String text) {
         Set<String> out = new LinkedHashSet<>();
         if (text == null) return new ArrayList<>();
         for (String line : text.split("\\r?\\n")) {
-            String w = line.trim();
-            if (w.isEmpty() || w.startsWith("#")) continue;
-            while (w.startsWith("/")) w = w.substring(1);
-            while (w.endsWith("/")) w = w.substring(0, w.length() - 1);
-            if (w.isEmpty() || w.contains("://") || w.contains("?") || w.contains("#") || w.contains(";")
-                    || w.chars().anyMatch(Character::isWhitespace)) continue;
-            boolean bad = false;
-            for (String seg : w.split("/")) if (seg.isEmpty() || seg.equals("..") || seg.equals(".")) { bad = true; break; }
-            if (bad) continue;
+            String w = trimWord(line);
+            if (w == null || rejectReason(w) != null) continue;
             out.add(w);
         }
         return new ArrayList<>(out);
+    }
+
+    /**
+     * The lines of a word list that {@link #parseWords} skips, each as {@code "word (reason)"}, so the settings can
+     * show them instead of dropping them silently. Blank lines and comments are not reported.
+     */
+    public static List<String> rejectedWords(String text) {
+        List<String> out = new ArrayList<>();
+        if (text == null) return out;
+        for (String line : text.split("\\r?\\n")) {
+            String w = trimWord(line);
+            if (w == null) continue;
+            String why = rejectReason(w);
+            if (why != null) out.add(line.trim() + " (" + why + ")");
+        }
+        return out;
+    }
+
+    /** The word without surrounding blanks and slashes, or null for a blank line or a comment. */
+    private static String trimWord(String line) {
+        String w = line.trim();
+        if (w.isEmpty() || w.startsWith("#")) return null;
+        while (w.startsWith("/")) w = w.substring(1);
+        while (w.endsWith("/")) w = w.substring(0, w.length() - 1);
+        return w;
+    }
+
+    /** Why a word is not mapped, or null when it is a plain path. */
+    private static String rejectReason(String w) {
+        if (w.isEmpty()) return "empty path";
+        if (w.contains("://")) return "a URL, not a path";
+        if (w.contains("?") || w.contains("#")) return "query or fragment";
+        if (w.contains(";")) return "path parameter";
+        if (w.contains("%")) return "encoded characters";
+        if (w.chars().anyMatch(Character::isWhitespace)) return "whitespace";
+        for (String seg : w.split("/")) {
+            if (seg.isEmpty()) return "empty segment";
+            if (seg.equals("..") || seg.equals(".")) return "dot segment";
+        }
+        return null;
     }
 
     /**

@@ -26,6 +26,15 @@ public final class SelfTest {
         return new Oracle(dir, List.of(absent), p("/", 200, "<html><body><h1>Welcome to the shop</h1><p>Browse our products and offers.</p></body></html>"));
     }
 
+    static boolean immutable(List<String> l) {
+        try {
+            l.add("x");
+            return false;
+        } catch (UnsupportedOperationException e) {
+            return true; // expected: the snapshot cannot be changed by a worker
+        }
+    }
+
     public static void main(String[] args) {
         // ---- path helpers
         T.eq("normalize strips query and trailing slash", "/admin", Paths.normalize("/admin/?x=1"));
@@ -138,6 +147,52 @@ public final class SelfTest {
         T.eq("tree origin first", "http://h:1", lines.get(0));
         T.check("tree keeps the finding flag", lines.stream().anyMatch(l -> l.contains("/admin/api/users") && l.contains("UNPROTECTED")));
         T.check("tree sorted by path", lines.get(1).contains("/admin [") && lines.get(2).contains("/admin/api/users"));
+
+        // ---- tree is bounded (large projects)
+        AreaTree big = new AreaTree();
+        boolean allAdded = true;
+        for (int i = 0; i < AreaTree.MAX_ENTRIES; i++) allAdded &= big.put("http://h:1", "/p" + i, "PUBLIC", 200, false);
+        T.check("tree accepts up to the cap", allAdded && big.size() == AreaTree.MAX_ENTRIES);
+        T.check("tree refuses a new path beyond the cap", !big.put("http://h:1", "/overflow", "PUBLIC", 200, false));
+        T.check("tree still updates a known path at the cap", big.put("http://h:1", "/p1", "PUBLIC", 200, true)
+                && big.size() == AreaTree.MAX_ENTRIES);
+        big.clear();
+        T.eq("tree clear", 0, big.size());
+
+        // ---- word-list validation (shown at save time)
+        String wordText = "# comment\n\nusers\n../etc/passwd\nadmin..;/x\n%2e/admin\nhttp://evil/x\na b\nok/./x\n";
+        T.eq("parseWords keeps only plain paths", List.of("users"), Paths.parseWords(wordText));
+        List<String> rejected = Paths.rejectedWords(wordText);
+        T.eq("rejectedWords lists every skipped line", 6, rejected.size());
+        T.check("rejected: dot segment named", rejected.contains("../etc/passwd (dot segment)"));
+        T.check("rejected: path parameter named", rejected.contains("admin..;/x (path parameter)"));
+        T.check("rejected: encoding named", rejected.contains("%2e/admin (encoded characters)"));
+        T.check("rejected: URL named", rejected.contains("http://evil/x (a URL, not a path)"));
+        T.check("rejected: comments and blank lines are not problems", rejected.stream().noneMatch(r -> r.startsWith("#")));
+        T.check("rejectedWords of null", Paths.rejectedWords(null).isEmpty());
+
+        // ---- settings snapshot and the problems it reports
+        ForbiddenMapperExtension.Settings ok = ForbiddenMapperExtension.Settings.of(true, "users\nreports\n", true, true,
+                true, true, 0, 800, 1, false, 200);
+        T.check("settings: built-in + custom words, no duplicates", ok.words().size() == Wordlist.BUILTIN.size()
+                && ok.words().contains("users"));
+        T.check("settings: no problems", ForbiddenMapperExtension.problems(ok).isEmpty());
+        ForbiddenMapperExtension.Settings bad = ForbiddenMapperExtension.Settings.of(false, "../x\n", true, true, true,
+                true, 0, 800, 1, false, 200);
+        List<String> probs = ForbiddenMapperExtension.problems(bad);
+        T.eq("settings: two problems (skipped word + empty list)", 2, probs.size());
+        T.check("settings: skipped word reported", probs.get(0).startsWith("1 custom word(s) will be skipped: ../x"));
+        T.check("settings: empty list reported", probs.get(1).startsWith("No words to map"));
+        T.check("settings: immutable word list", immutable(ok.words()));
+        ForbiddenMapperExtension.Settings d = ForbiddenMapperExtension.Settings.defaults();
+        T.check("settings: active scan check is opt-in", !d.scan() && d.scanMax() > 0 && d.scanMax() <= 1000);
+
+        // ---- descriptive name, no bypass vocabulary
+        T.eq("descriptive name", "ForbiddenMapper – 401/403 Access Control Mapper", ForbiddenMapperExtension.NAME);
+        T.eq("tab keeps the short name", "ForbiddenMapper", ForbiddenMapperExtension.TAB);
+        T.check("name does not read like a bypass tool", !ForbiddenMapperExtension.NAME.toLowerCase().contains("bypass"));
+        T.check("built-in words carry no bypass tricks", Wordlist.BUILTIN.stream().noneMatch(w -> w.contains(";")
+                || w.contains("%") || w.contains("..") || w.contains("//")));
 
         T.done();
     }

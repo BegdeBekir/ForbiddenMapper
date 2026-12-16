@@ -20,6 +20,30 @@ public final class Net {
     /** Upper bound for one back-off wait, in milliseconds (Retry-After is capped to this). */
     public static volatile long maxBackoffMillis = 10_000;
 
+    /** Where failed requests are reported; set by {@link #logTo} (every extension does so via {@link Workers#pool}). */
+    private static volatile burp.api.montoya.logging.Logging log;
+
+    /** Report request failures to this extension's Errors tab instead of only returning null. */
+    public static void logTo(MontoyaApi api) {
+        try {
+            log = api.logging();
+        } catch (RuntimeException e) {
+            log = null;
+        }
+    }
+
+    private static void failed(HttpRequest req, Exception e) {
+        burp.api.montoya.logging.Logging l = log;
+        if (l == null) return;
+        String url;
+        try {
+            url = req.url();
+        } catch (RuntimeException ex) {
+            url = "(unknown URL)";
+        }
+        l.logToError("Request failed: " + req.method() + " " + url + " — " + e);
+    }
+
     /**
      * Sends the request; returns null on network failure or missing response.
      * Rate limiting (429, or 503 with Retry-After) is retried with back-off so long scans do not fill up with
@@ -33,6 +57,7 @@ public final class Net {
             try {
                 rr = http.sendRequest(req);
             } catch (Exception e) {
+                failed(req, e);
                 rr = null;
             }
             if (!ok(rr)) {
@@ -54,6 +79,7 @@ public final class Net {
             HttpRequestResponse rr = http.sendRequest(req);
             return ok(rr) ? rr : null;
         } catch (Exception e) {
+            failed(req, e);
             return null;
         }
     }
@@ -84,6 +110,7 @@ public final class Net {
     }
 
     public static HttpRequestResponse send(MontoyaApi api, HttpRequest req) {
+        if (log == null) logTo(api);
         return send(api.http(), req);
     }
 

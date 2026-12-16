@@ -2,10 +2,17 @@ package io.github.begdebekir.burp.forbiddenmapper;
 
 import burp.api.montoya.BurpExtension;
 import burp.api.montoya.MontoyaApi;
+import burp.api.montoya.http.Http;
 import burp.api.montoya.http.message.HttpRequestResponse;
 import burp.api.montoya.http.message.requests.HttpRequest;
+import burp.api.montoya.scanner.AuditResult;
+import burp.api.montoya.scanner.ConsolidationAction;
+import burp.api.montoya.scanner.audit.insertionpoint.AuditInsertionPoint;
+import burp.api.montoya.scanner.audit.issues.AuditIssue;
 import burp.api.montoya.scanner.audit.issues.AuditIssueConfidence;
 import burp.api.montoya.scanner.audit.issues.AuditIssueSeverity;
+import burp.api.montoya.scanner.scancheck.ActiveScanCheck;
+import burp.api.montoya.scanner.scancheck.ScanCheckType;
 import burp.api.montoya.ui.contextmenu.ContextMenuEvent;
 import burp.api.montoya.ui.contextmenu.ContextMenuItemsProvider;
 import io.github.begdebekir.burp.common.Issues;
@@ -25,6 +32,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Collections;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
@@ -39,28 +47,55 @@ import java.util.concurrent.atomic.AtomicInteger;
  * definitely-absent siblings, so it can tell "exists but you may not see it" from "does not exist". It then requests
  * a word list of children under the forbidden area, classifies each with that oracle, shows the existing ones as a
  * tree, and reports a child that serves content while its parent is protected ("access control enforced on the parent
- * but not on a child"), plus the same gap on alternate routes to a protected child. It does not mutate requests to
- * evade the block: it maps what is there and checks that enforcement is consistent.</p>
+ * but not on a child"), plus the same gap on alternate routes to a protected child.</p>
+ *
+ * <p>ForbiddenMapper is not a 401/403 bypass tool: it never mutates the forbidden request (no path-normalisation
+ * tricks, no encodings, no override headers, no method or protocol changes) and it never reports that the original
+ * path became reachable. Every discovery request is an ordinary GET of an ordinary path with the user's own session;
+ * the finding is a <em>different</em> path that the application serves while it protects its parent.</p>
+ *
+ * <p>The same engine ({@link Job}) runs from the context menu ("map the area behind this path", on demand, with the
+ * full request budget and recursion depth) and, when the user opts in, as a bounded {@link ActiveScanCheck} on 401/403
+ * GET responses that Burp's scanner audits (one level, its own small budget, each area mapped once per session).</p>
  */
 public class ForbiddenMapperExtension implements BurpExtension {
-    static final String NAME = "ForbiddenMapper";
+    /** Shown in Burp's Extensions list and the BApp Store; the tab keeps the short name. */
+    static final String NAME = "ForbiddenMapper \u2013 401/403 Access Control Mapper";
+    static final String TAB = "ForbiddenMapper";
     static final String ISSUE_CHILD = "Access control enforced on the parent but not on a child (ForbiddenMapper)";
     static final String ISSUE_ALT = "Access control inconsistent across alternate routes (ForbiddenMapper)";
     static final int ABSENT_SAMPLES = 3;
+    /** Response bodies longer than this are compared on their first part only (bounds memory and comparison time). */
+    static final int MAX_BODY = 200_000;
+    /** Areas the scan check already mapped this session (bounded, cleared on unload). */
+    static final int MAX_SCANNED = 5_000;
 
     private MontoyaApi api;
     private ExecutorService pool;
-    private ResultsTable table;
+    private volatile ResultsTable table;
     private final AreaTree areaTree = new AreaTree();
-    private JTree tree;
-    private DefaultTreeModel treeModel;
+    private volatile JTree tree;
+    private volatile DefaultTreeModel treeModel;
     private final AtomicBoolean treePending = new AtomicBoolean();
+    private final AtomicBoolean treeFullLogged = new AtomicBoolean();
+    /** Latest settings snapshot, refreshed on the EDT whenever a setting changes; read by the active scan check. */
+    private volatile Settings current = Settings.defaults();
+    private final Set<String> scanned = Collections.synchronizedSet(Collections.newSetFromMap(
+            new LinkedHashMap<String, Boolean>(64, 0.75f, false) {
+                private static final long serialVersionUID = 1L;
+
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, Boolean> e) { return size() > MAX_SCANNED; }
+            }));
 
     private final AtomicInteger rowNo = new AtomicInteger();
     private final AtomicInteger probes = new AtomicInteger();
     private final AtomicInteger existing = new AtomicInteger();
     private final AtomicInteger findings = new AtomicInteger();
+    private final AtomicInteger failures = new AtomicInteger();
     private final AtomicInteger stopGen = new AtomicInteger();
+    /** Why the last map ended early (budget, Stop), shown next to the counters; empty when it completed. */
+    private volatile String lastNote = "";
 
     private JTextArea customWords;
     private JCheckBox builtin;
@@ -68,10 +103,13 @@ public class ForbiddenMapperExtension implements BurpExtension {
     private JCheckBox testAlternates;
     private JCheckBox reportIssues;
     private JCheckBox inScopeOnly;
+    private JCheckBox scanEnabled;
     private JSpinner delayMs;
     private JSpinner maxRequests;
+    private JSpinner scanMax;
     private JSpinner depth;
-    private JLabel stats;
+    private volatile JLabel stats;
+    private JLabel problem;
 
     @Override
     public void initialize(MontoyaApi api) {
@@ -81,20 +119,26 @@ public class ForbiddenMapperExtension implements BurpExtension {
         SwingUtilities.invokeLater(() -> {
             JComponent ui = buildUi();
             Ui.themed(api, ui);
-            api.userInterface().registerSuiteTab(NAME, ui);
+            api.userInterface().registerSuiteTab(TAB, ui);
         });
         api.userInterface().registerContextMenuItemsProvider(new Menu());
+        api.scanner().registerActiveScanCheck(new Active(), ScanCheckType.PER_REQUEST);
         api.extension().registerUnloadingHandler(() -> {
             stopGen.incrementAndGet();
             if (pool != null) pool.shutdownNow();
             try {
-                if (table != null) table.saveNow();
+                ResultsTable t = table;
+                if (t != null) t.saveNow();
             } catch (Throwable t) {
-                api.logging().logToError("ForbiddenMapper: could not save results: " + sw(t));
+                api.logging().logToError(TAB + ": could not save results on unload: " + sw(t));
             }
+            scanned.clear();
+            areaTree.clear();
         });
         api.logging().logToOutput(NAME + " loaded — right-click a 401/403 request and choose "
-                + "\"ForbiddenMapper: map the area behind this path\".");
+                + "\"ForbiddenMapper: map the area behind this path\". It maps what exists behind the block and never "
+                + "mutates the forbidden request. Tick \"Also map 401/403 responses during active scans\" to let Burp's "
+                + "scanner run a bounded map on the 401/403 GET responses it audits.");
     }
 
     // ------------------------------------------------------------------ UI
@@ -108,10 +152,25 @@ public class ForbiddenMapperExtension implements BurpExtension {
         testAlternates = new JCheckBox("Check alternate routes of protected children", Ui.prefBool(api, "fm.alt", true));
         reportIssues = new JCheckBox("Report confirmed gaps as Burp issues", Ui.prefBool(api, "fm.issues", true));
         inScopeOnly = new JCheckBox("Only in-scope targets", Ui.prefBool(api, "fm.scope", true));
-        delayMs = new JSpinner(new SpinnerNumberModel(parseInt(Ui.pref(api, "fm.delay", "0"), 0), 0, 10000, 50));
-        maxRequests = new JSpinner(new SpinnerNumberModel(parseInt(Ui.pref(api, "fm.max", "800"), 800), 20, 100000, 50));
-        depth = new JSpinner(new SpinnerNumberModel(Math.max(1, Math.min(3, parseInt(Ui.pref(api, "fm.depth", "1"), 1))), 1, 3, 1));
-        stats = new JLabel("Requests: 0 | Existing: 0 | Unprotected: 0");
+        scanEnabled = new JCheckBox("Also map 401/403 responses during active scans (Professional)", Ui.prefBool(api, "fm.scan", false));
+        delayMs = new JSpinner(new SpinnerNumberModel(clamp(parseInt(Ui.pref(api, "fm.delay", "0"), 0), 0, 10000), 0, 10000, 50));
+        maxRequests = new JSpinner(new SpinnerNumberModel(clamp(parseInt(Ui.pref(api, "fm.max", "800"), 800), 20, 100000), 20, 100000, 50));
+        scanMax = new JSpinner(new SpinnerNumberModel(clamp(parseInt(Ui.pref(api, "fm.scanmax", "200"), 200), 30, 1000), 30, 1000, 10));
+        depth = new JSpinner(new SpinnerNumberModel(clamp(parseInt(Ui.pref(api, "fm.depth", "1"), 1), 1, 3), 1, 3, 1));
+        stats = new JLabel(statsText());
+        problem = Ui.plainLabel(" ");
+        problem.setForeground(new Color(0xC0, 0x30, 0x30));
+
+        Runnable refresh = () -> { current = snapshot(); showProblems(); };
+        javax.swing.event.DocumentListener dl = new javax.swing.event.DocumentListener() {
+            @Override public void insertUpdate(javax.swing.event.DocumentEvent e) { refresh.run(); }
+            @Override public void removeUpdate(javax.swing.event.DocumentEvent e) { refresh.run(); }
+            @Override public void changedUpdate(javax.swing.event.DocumentEvent e) { refresh.run(); }
+        };
+        customWords.getDocument().addDocumentListener(dl);
+        for (JCheckBox b : new JCheckBox[]{builtin, onlyExisting, testAlternates, reportIssues, inScopeOnly, scanEnabled})
+            b.addItemListener(e -> refresh.run());
+        for (JSpinner sp : new JSpinner[]{delayMs, maxRequests, scanMax, depth}) sp.addChangeListener(e -> refresh.run());
 
         JButton save = Ui.button("Save settings", e -> saveSettings());
         JButton load = Ui.button("Load word file…", e -> {
@@ -132,20 +191,26 @@ public class ForbiddenMapperExtension implements BurpExtension {
                 Ui.field("Delay between requests (ms): ", delayMs),
                 Ui.field("Request budget per map: ", maxRequests),
                 Ui.field("Levels to map below the base (1-3): ", depth),
-                Ui.row(save, stop, stats));
+                Ui.row(scanEnabled),
+                Ui.field("Request budget per area in active scans: ", scanMax),
+                Ui.row(save, stop, stats),
+                problem);
         JPanel config = new JPanel(new GridLayout(1, 2, 8, 0));
         config.add(left);
         config.add(right);
 
-        table = new ResultsTable(api,
+        ResultsTable table = new ResultsTable(api,
                 new String[]{"#", "Area", "Path", "Status", "Length", "Classification", "Confidence", "Detail"},
                 new Class<?>[]{Integer.class, String.class, String.class, Integer.class, Integer.class, String.class, String.class, String.class});
         table.persistIn("table");
         table.setReportTitle("ForbiddenMapper — content behind 401/403 and enforcement consistency");
         table.setColumnWidths(45, 240, 240, 55, 65, 130, 85, 460);
+        this.table = table;
 
-        treeModel = new DefaultTreeModel(new DefaultMutableTreeNode("Mapped areas"));
-        tree = new JTree(treeModel);
+        DefaultTreeModel treeModel = new DefaultTreeModel(new DefaultMutableTreeNode("Mapped areas"));
+        JTree tree = new JTree(treeModel);
+        this.treeModel = treeModel;
+        this.tree = tree;
         tree.setCellRenderer(new DefaultTreeCellRenderer() {
             private static final long serialVersionUID = 1L;
 
@@ -155,16 +220,17 @@ public class ForbiddenMapperExtension implements BurpExtension {
                 return super.getTreeCellRendererComponent(t, v, sel, exp, leaf, row, focus);
             }
         });
-        JButton clearTree = Ui.button("Clear tree", e -> { areaTree.clear(); scheduleTree(); });
+        JButton clearTree = Ui.button("Clear tree", e -> { areaTree.clear(); treeFullLogged.set(false); scheduleTree(); });
         JPanel treePanel = new JPanel(new BorderLayout());
         treePanel.add(Ui.row(new JLabel("Existing paths"), clearTree), BorderLayout.NORTH);
         treePanel.add(new JScrollPane(tree), BorderLayout.CENTER);
 
         JPanel top = new JPanel(new BorderLayout());
-        top.add(Ui.header("ForbiddenMapper — map what is behind a 401/403",
-                "Right-click a forbidden path → <b>map the area behind this path</b>. Random absent siblings teach the "
-                        + "oracle what <b>NOT-FOUND</b> looks like, so <b>EXISTS-PROTECTED</b> children are told apart; a "
-                        + "<b>PUBLIC</b> child under a protected parent is an access-control gap (red)."), BorderLayout.NORTH);
+        top.add(Ui.header("ForbiddenMapper — map what exists behind a 401/403 and where enforcement is inconsistent",
+                "Not a bypass tool: the forbidden request is never mutated. Right-click a forbidden path → <b>map the area "
+                        + "behind this path</b>. Random absent siblings teach the oracle what <b>NOT-FOUND</b> looks like, so "
+                        + "<b>EXISTS-PROTECTED</b> children are told apart; a <b>PUBLIC</b> child or alternate route under a "
+                        + "protected parent is an access-control gap (red)."), BorderLayout.NORTH);
         top.add(config, BorderLayout.CENTER);
 
         JSplitPane split = new JSplitPane(JSplitPane.HORIZONTAL_SPLIT, treePanel, table);
@@ -172,36 +238,87 @@ public class ForbiddenMapperExtension implements BurpExtension {
         JPanel root = new JPanel(new BorderLayout());
         root.add(top, BorderLayout.NORTH);
         root.add(split, BorderLayout.CENTER);
+        current = snapshot();
+        showProblems();
         Ui.later(this::rebuildTreeFromRows); // after the persisted rows have been restored
         return root;
     }
 
+    /** Shows the custom words that will be skipped, and an empty word list, under the settings. Must run on the EDT. */
+    private void showProblems() {
+        List<String> msgs = problems(current);
+        problem.setText(msgs.isEmpty() ? " " : String.join(" · ", msgs));
+    }
+
+    /** Problems with a settings snapshot that make part of a map be skipped (shown in the tab and in the results). */
+    static List<String> problems(Settings s) {
+        List<String> out = new ArrayList<>();
+        if (!s.rejected().isEmpty()) {
+            List<String> shown = s.rejected().subList(0, Math.min(5, s.rejected().size()));
+            out.add(s.rejected().size() + " custom word(s) will be skipped: " + String.join(", ", shown)
+                    + (s.rejected().size() > shown.size() ? ", …" : ""));
+        }
+        if (s.words().isEmpty())
+            out.add("No words to map: tick the built-in list or add custom words (only the base path will be classified)");
+        return out;
+    }
+
     private void saveSettings() {
+        current = snapshot();
+        showProblems();
         Ui.savePref(api, "fm.words", customWords.getText());
         Ui.savePrefBool(api, "fm.builtin", builtin.isSelected());
         Ui.savePrefBool(api, "fm.only", onlyExisting.isSelected());
         Ui.savePrefBool(api, "fm.alt", testAlternates.isSelected());
         Ui.savePrefBool(api, "fm.issues", reportIssues.isSelected());
         Ui.savePrefBool(api, "fm.scope", inScopeOnly.isSelected());
+        Ui.savePrefBool(api, "fm.scan", scanEnabled.isSelected());
         Ui.savePref(api, "fm.delay", String.valueOf(delayMs.getValue()));
         Ui.savePref(api, "fm.max", String.valueOf(maxRequests.getValue()));
+        Ui.savePref(api, "fm.scanmax", String.valueOf(scanMax.getValue()));
         Ui.savePref(api, "fm.depth", String.valueOf(depth.getValue()));
     }
 
+    /** Parsing fallback for a stored preference: the default is the intended value for a malformed number. */
     private static int parseInt(String s, int def) {
         try { return Integer.parseInt(s.trim()); } catch (RuntimeException e) { return def; }
     }
 
-    /** Settings captured on the EDT when an action starts, so workers never read Swing components. */
-    record Settings(List<String> words, boolean onlyExisting, boolean alternates, boolean issues, boolean scopeOnly,
-                    int delay, int max, int depth) {}
+    private static int clamp(int v, int lo, int hi) {
+        return Math.max(lo, Math.min(hi, v));
+    }
 
+    /**
+     * Every setting the engine needs, read from the Swing components on the event thread only. Workers and the scan
+     * check receive this immutable snapshot, so no Swing component is ever read off the EDT.
+     */
+    record Settings(List<String> words, List<String> rejected, boolean onlyExisting, boolean alternates, boolean issues,
+                    boolean scopeOnly, int delay, int max, int depth, boolean scan, int scanMax) {
+        Settings {
+            words = List.copyOf(words);
+            rejected = List.copyOf(rejected);
+        }
+
+        static Settings defaults() {
+            return new Settings(Wordlist.BUILTIN, List.of(), true, true, true, true, 0, 800, 1, false, 200);
+        }
+
+        static Settings of(boolean builtin, String customWords, boolean onlyExisting, boolean alternates, boolean issues,
+                           boolean scopeOnly, int delay, int max, int depth, boolean scan, int scanMax) {
+            List<String> words = new ArrayList<>();
+            if (builtin) words.addAll(Wordlist.BUILTIN);
+            for (String w : Paths.parseWords(customWords)) if (!words.contains(w)) words.add(w);
+            return new Settings(words, Paths.rejectedWords(customWords), onlyExisting, alternates, issues, scopeOnly,
+                    delay, max, depth, scan, scanMax);
+        }
+    }
+
+    /** Reads every setting from the Swing components. Must be called on the EDT. */
     Settings snapshot() {
-        List<String> words = new ArrayList<>();
-        if (builtin.isSelected()) words.addAll(Wordlist.BUILTIN);
-        for (String w : Paths.parseWords(customWords.getText())) if (!words.contains(w)) words.add(w);
-        return new Settings(words, onlyExisting.isSelected(), testAlternates.isSelected(), reportIssues.isSelected(),
-                inScopeOnly.isSelected(), (Integer) delayMs.getValue(), (Integer) maxRequests.getValue(), (Integer) depth.getValue());
+        return Settings.of(builtin.isSelected(), customWords.getText(), onlyExisting.isSelected(),
+                testAlternates.isSelected(), reportIssues.isSelected(), inScopeOnly.isSelected(),
+                (Integer) delayMs.getValue(), (Integer) maxRequests.getValue(), (Integer) depth.getValue(),
+                scanEnabled.isSelected(), (Integer) scanMax.getValue());
     }
 
     // ------------------------------------------------------------------ engine
@@ -213,12 +330,20 @@ public class ForbiddenMapperExtension implements BurpExtension {
         StopMapping(String why) { super(why, null, false, false); }
     }
 
-    /** One user action: its request template, budget and per-directory oracles. Used by one worker thread. */
+    /**
+     * One map (a context-menu action or one scan-check invocation): its request template, the {@link Http} to send
+     * with (Burp's scanner connection for active scans, {@code api.http()} for the menu), its budget and depth, the
+     * per-directory oracles and the issues it confirms. Used by one thread; lives only while the map runs.
+     */
     final class Job {
         final HttpRequest template;
         final String origin;
         final Settings s;
+        final Http http;
+        final int max;
+        final int depth;
         final int gen = stopGen.get();
+        final List<AuditIssue> issues = new ArrayList<>();
         int used;
         final Map<String, Oracle> oracles = new HashMap<>();
         final Map<String, List<HttpRequestResponse>> absentEvidence = new HashMap<>();
@@ -226,18 +351,25 @@ public class ForbiddenMapperExtension implements BurpExtension {
         Probe publicRef;
         HttpRequestResponse publicRefRr;
 
-        Job(HttpRequest req, Settings s) {
+        Job(HttpRequest req, Settings s, Http http, int max, int depth) {
             this.template = template(req);
             this.origin = Net.origin(req);
             this.s = s;
+            this.http = http;
+            this.max = max;
+            this.depth = depth;
         }
 
         HttpRequestResponse send(String path) {
             if (stopGen.get() != gen || Thread.currentThread().isInterrupted()) throw new StopMapping("stopped");
-            if (used >= s.max) throw new StopMapping("request budget of " + s.max + " reached");
+            if (used >= max) throw new StopMapping("request budget of " + max + " reached");
             used++;
-            HttpRequestResponse rr = Net.send(api, template.withPath(path));
+            HttpRequestResponse rr = Net.send(http, template.withPath(path));
             probes.incrementAndGet();
+            if (!Net.ok(rr)) {
+                failures.incrementAndGet();
+                api.logging().logToError(TAB + ": no response for " + origin + path + " (classified as UNDETERMINED)");
+            }
             if (s.delay > 0) Workers.sleep(s.delay);
             updateStats();
             return rr;
@@ -268,7 +400,11 @@ public class ForbiddenMapperExtension implements BurpExtension {
         }
     }
 
-    /** The user's request turned into a side-effect-free GET template (same headers, so the same session). */
+    /**
+     * The user's request turned into a side-effect-free GET template (same headers, so the same session). Discovery
+     * requests are always plain GETs of plain paths; the protection of the base is judged on that GET as well, so a
+     * non-GET selection never produces a finding about a method change.
+     */
     static HttpRequest template(HttpRequest req) {
         HttpRequest t = req;
         if (!"GET".equalsIgnoreCase(req.method())) {
@@ -282,15 +418,35 @@ public class ForbiddenMapperExtension implements BurpExtension {
 
     static Probe probe(HttpRequestResponse rr, String path) {
         if (!Net.ok(rr)) return Probe.none(path);
-        return new Probe(path, Net.status(rr), Net.body(rr),
+        String body = Net.body(rr);
+        if (body.length() > MAX_BODY) body = body.substring(0, MAX_BODY);
+        return new Probe(path, Net.status(rr), body,
                 rr.response().headerValue("Content-Type"), rr.response().headerValue("Location"));
     }
 
     /** A path known to be protected in this map, with its response (the evidence for a gap below it). */
     record Protected(String path, Probe probe, HttpRequestResponse rr) {}
 
-    /** "Map the area behind this path". Runs on the worker pool. */
-    void map(HttpRequestResponse selected, Settings s) {
+    /** "Map the area behind this path" from the context menu. Runs on the worker pool. */
+    void mapFromMenu(HttpRequestResponse selected, Settings s) {
+        Job job = new Job(selected.request(), s, api.http(), s.max(), s.depth());
+        map(job, selected, "manual");
+        if (!s.issues()) return;
+        for (AuditIssue i : job.issues) {
+            try {
+                // A manual map is not a scanner task, so its confirmed findings are added to the site map.
+                api.siteMap().add(i);
+            } catch (RuntimeException e) {
+                api.logging().logToError(TAB + ": could not add the issue \"" + i.name() + "\" for " + i.baseUrl()
+                        + " to the site map (Burp issues need Burp Suite Professional; the result is still in the "
+                        + "ForbiddenMapper table): " + e);
+            }
+        }
+    }
+
+    /** Maps the area behind one forbidden request with the given job; confirmed issues are collected in the job. */
+    void map(Job job, HttpRequestResponse selected, String via) {
+        Settings s = job.s;
         HttpRequest req = selected.request();
         String base = Paths.normalize(req.pathWithoutQuery());
         try {
@@ -298,8 +454,8 @@ public class ForbiddenMapperExtension implements BurpExtension {
                 log("skipped " + req.url() + " — not in scope (untick \"Only in-scope targets\" to allow).");
                 return;
             }
-            Job job = new Job(req, s);
-            log("mapping " + job.origin + base + " with " + s.words.size() + " words, budget " + s.max + " requests.");
+            log("mapping " + job.origin + base + " (" + via + ") with " + s.words.size() + " words, budget "
+                    + job.max + " requests, depth " + job.depth + ".");
             HttpRequestResponse baseRr = Net.ok(selected) && "GET".equalsIgnoreCase(req.method()) ? selected : job.send(base);
             job.tested.add(base);
             Probe baseProbe = probe(baseRr, base);
@@ -316,10 +472,13 @@ public class ForbiddenMapperExtension implements BurpExtension {
             boolean baseProtected = baseProbe.isBlocked() || baseV.kind() == Kind.EXISTS_PROTECTED;
             Oracle area = job.oracle(base);
             String areaName = job.origin + base;
+            List<String> skipped = problems(s);
             addRow(job, areaName, base, baseRr, baseProbe, baseV,
                     "mapping base · " + baseV.reason() + " · inside: " + area.describe()
-                            + (baseProtected ? "" : " · base is not protected, so no enforcement gap can be reported"),
+                            + (baseProtected ? "" : " · base is not protected, so no enforcement gap can be reported")
+                            + (skipped.isEmpty() ? "" : " · SETTINGS: " + String.join(" · ", skipped)),
                     false, evidence(job, baseRr, "Base", parentOracle, null, null));
+            for (String p : skipped) log("settings problem while mapping " + areaName + ": " + p);
 
             Protected guard = baseProtected ? new Protected(base, baseProbe, baseRr) : null;
             List<Protected> protectedFound = new ArrayList<>();
@@ -327,16 +486,18 @@ public class ForbiddenMapperExtension implements BurpExtension {
             try {
                 mapDir(job, areaName, base, guard, s.words, 1, protectedFound);
                 if (s.alternates) alternates(job, areaName, base, protectedFound);
+                lastNote = "";
             } catch (StopMapping stop) {
-                log("map of " + areaName + " ended early: " + stop.getMessage());
+                endedEarly(areaName, stop);
             }
             log("map of " + areaName + " done: " + job.used + " requests.");
         } catch (StopMapping stop) {
-            log("map of " + base + " ended early: " + stop.getMessage());
+            endedEarly(job.origin + base, stop);
         } catch (Throwable t) {
-            log("error mapping " + req.url() + ": " + t);
-            api.logging().logToError(sw(t));
+            failures.incrementAndGet();
+            api.logging().logToError(TAB + ": error mapping " + req.url() + " (" + via + "): " + sw(t));
         } finally {
+            updateStats();
             scheduleTree();
         }
     }
@@ -362,7 +523,7 @@ public class ForbiddenMapperExtension implements BurpExtension {
                 }
             }
         }
-        if (level >= job.s.depth) return;
+        if (level >= job.depth) return;
         List<String> single = new ArrayList<>();
         for (String w : words) if (!w.contains("/")) single.add(w);
         for (Map.Entry<String, Kind> c : children.entrySet()) {
@@ -416,7 +577,7 @@ public class ForbiddenMapperExtension implements BurpExtension {
         }
         if (finding) {
             findings.incrementAndGet();
-            if (job.s.issues) report(job, path, rr, confirm, guard, o, alternate);
+            job.issues.add(issue(job, path, rr, confirm, guard, o, alternate));
         }
         updateStats();
     }
@@ -437,13 +598,18 @@ public class ForbiddenMapperExtension implements BurpExtension {
 
     private void addRow(Job job, String area, String path, HttpRequestResponse rr, Probe p, Verdict v, String detail,
                         boolean finding, LinkedHashMap<String, HttpRequestResponse> msgs) {
+        ResultsTable table = this.table;
+        if (table == null) {
+            api.logging().logToError(TAB + ": the results tab is not ready; row for " + job.origin + path + " not shown");
+            return;
+        }
         Color color = finding ? ResultsTable.RED
                 : v.kind() == Kind.EXISTS_PROTECTED ? ResultsTable.YELLOW
                 : v.kind().exists ? ResultsTable.GREEN : null;
         table.add(new Object[]{rowNo.incrementAndGet(), area, path, p.status(), Net.length(rr), v.kind().label,
                 v.confidence().name().toLowerCase(Locale.ROOT), detail}, color, msgs);
         if (v.kind().exists) {
-            areaTree.put(job.origin, path, v.kind().label, p.status(), finding);
+            putTree(job.origin, path, v.kind().label, p.status(), finding);
             scheduleTree();
         }
     }
@@ -454,7 +620,7 @@ public class ForbiddenMapperExtension implements BurpExtension {
         String path = Paths.normalize(req.pathWithoutQuery());
         try {
             if (s.scopeOnly && !req.isInScope()) { log("skipped " + req.url() + " — not in scope."); return; }
-            Job job = new Job(req, s);
+            Job job = new Job(req, s, api.http(), s.max(), 1);
             HttpRequestResponse rr = Net.ok(selected) && "GET".equalsIgnoreCase(req.method()) ? selected : job.send(path);
             Probe p = probe(rr, path);
             job.loadPublicRef(path);
@@ -472,16 +638,17 @@ public class ForbiddenMapperExtension implements BurpExtension {
         } catch (StopMapping stop) {
             log("classification of " + path + " ended early: " + stop.getMessage());
         } catch (Throwable t) {
-            log("error classifying " + req.url() + ": " + t);
-            api.logging().logToError(sw(t));
+            failures.incrementAndGet();
+            api.logging().logToError(TAB + ": error classifying " + req.url() + ": " + sw(t));
         } finally {
             updateStats();
             scheduleTree();
         }
     }
 
-    private void report(Job job, String path, HttpRequestResponse rr, HttpRequestResponse confirm, Protected guard,
-                        Oracle o, boolean alternate) {
+    /** The scanner issue for one confirmed enforcement gap. */
+    private AuditIssue issue(Job job, String path, HttpRequestResponse rr, HttpRequestResponse confirm, Protected guard,
+                             Oracle o, boolean alternate) {
         List<HttpRequestResponse> absent = job.absentEvidence.getOrDefault(o.dir, List.of());
         String child = Issues.code(path);
         String parent = Issues.code(guard.path());
@@ -498,8 +665,7 @@ public class ForbiddenMapperExtension implements BurpExtension {
                 + "mutations were used; this is the ordinary route."
                 + (alternate ? "<br><br>Check that this route returns the same data as the protected one; if it does, "
                     + "authorization is enforced on one route but not on the other." : "");
-        try {
-            api.siteMap().add(Issues.issue(alternate ? ISSUE_ALT : ISSUE_CHILD, detail,
+        return Issues.issue(alternate ? ISSUE_ALT : ISSUE_CHILD, detail,
                     "Enforce authorization in the application for every route and every resource below a protected area, "
                             + "ideally with one deny-by-default rule on the area (and on every API prefix that exposes the same "
                             + "data) rather than per-page checks.",
@@ -508,9 +674,42 @@ public class ForbiddenMapperExtension implements BurpExtension {
                             + "correctly refused at the parent. Content discovery behind a 401/403 finds such gaps.",
                     rr, alternate ? AuditIssueSeverity.MEDIUM : AuditIssueSeverity.HIGH,
                     alternate ? AuditIssueConfidence.TENTATIVE : AuditIssueConfidence.FIRM,
-                    guard.rr(), rr, confirm, absent.isEmpty() ? null : absent.get(0)));
-        } catch (Exception e) {
-            // Community edition: issues are unavailable; the table still shows the result.
+                    guard.rr(), rr, confirm, absent.isEmpty() ? null : absent.get(0));
+    }
+
+    // ------------------------------------------------------------------ scanner
+
+    /** True when the scan check should map the area behind this base request/response. */
+    static boolean scannable(HttpRequestResponse base) {
+        if (base == null || base.request() == null || !Net.ok(base)) return false;
+        if (!"GET".equalsIgnoreCase(base.request().method())) return false;
+        int st = Net.status(base);
+        return st == 401 || st == 403;
+    }
+
+    /**
+     * Active scan check (Burp Suite Professional), opt-in: when Burp's scanner audits a GET that answers 401/403, the
+     * same engine as the context-menu action maps one level below it with the scan budget, and the confirmed gaps are
+     * returned to Burp, which manages scheduling, de-duplication and the issue lifecycle. Each area is mapped once per
+     * session. Rows also appear in the ForbiddenMapper table with their evidence.
+     */
+    private final class Active implements ActiveScanCheck {
+        @Override public String checkName() { return "ForbiddenMapper 401/403 access control map"; }
+
+        @Override
+        public AuditResult doCheck(HttpRequestResponse base, AuditInsertionPoint ip, Http http) {
+            Settings s = current;
+            if (!s.scan() || !scannable(base)) return AuditResult.auditResult();
+            String key = Net.origin(base.request()) + Paths.normalize(base.request().pathWithoutQuery());
+            if (!scanned.add(key)) return AuditResult.auditResult();
+            Job job = new Job(base.request(), s, http, s.scanMax(), 1);
+            map(job, base, "active scan");
+            return AuditResult.auditResult(job.issues);
+        }
+
+        @Override
+        public ConsolidationAction consolidateIssues(AuditIssue existing, AuditIssue newIssue) {
+            return Issues.consolidate(existing, newIssue);
         }
     }
 
@@ -530,8 +729,16 @@ public class ForbiddenMapperExtension implements BurpExtension {
         if (treePending.compareAndSet(false, true)) Ui.later(() -> { treePending.set(false); rebuildTree(); });
     }
 
+    private void putTree(String origin, String path, String kind, int status, boolean finding) {
+        if (!areaTree.put(origin, path, kind, status, finding) && treeFullLogged.compareAndSet(false, true))
+            api.logging().logToError(TAB + ": the tree view holds " + AreaTree.MAX_ENTRIES + " paths; further paths "
+                    + "are listed in the results table only (Clear tree to reset).");
+    }
+
     private void rebuildTree() {
-        if (treeModel == null) return;
+        DefaultTreeModel treeModel = this.treeModel;
+        JTree tree = this.tree;
+        if (treeModel == null || tree == null) return;
         DefaultMutableTreeNode root = new DefaultMutableTreeNode("Mapped areas");
         for (AreaTree.Entry e : areaTree.entries()) {
             DefaultMutableTreeNode node = child(root, e.origin());
@@ -555,6 +762,8 @@ public class ForbiddenMapperExtension implements BurpExtension {
 
     /** Rebuilds the tree from the persisted table rows (results survive a Burp restart). */
     private void rebuildTreeFromRows() {
+        ResultsTable table = this.table;
+        if (table == null) return;
         try {
             for (ResultsTable.Row r : table.rows()) {
                 Kind k = Kind.fromLabel(String.valueOf(r.value(5)));
@@ -563,11 +772,11 @@ public class ForbiddenMapperExtension implements BurpExtension {
                 int s = area.indexOf("://");
                 int slash = s < 0 ? -1 : area.indexOf('/', s + 3);
                 String origin = slash < 0 ? area : area.substring(0, slash);
-                areaTree.put(origin, String.valueOf(r.value(2)), k.label, parseInt(String.valueOf(r.value(3)), -1),
+                putTree(origin, String.valueOf(r.value(2)), k.label, parseInt(String.valueOf(r.value(3)), -1),
                         String.valueOf(r.value(7)).startsWith("UNPROTECTED"));
             }
         } catch (RuntimeException e) {
-            api.logging().logToError("ForbiddenMapper: could not rebuild the tree: " + sw(e));
+            api.logging().logToError(TAB + ": could not rebuild the tree from the saved results: " + sw(e));
         }
         rebuildTree();
     }
@@ -579,13 +788,27 @@ public class ForbiddenMapperExtension implements BurpExtension {
 
     // ------------------------------------------------------------------ misc
 
-    private void updateStats() {
-        if (stats == null) return;
-        String t = "Requests: " + probes.get() + " | Existing: " + existing.get() + " | Unprotected: " + findings.get();
-        Ui.later(() -> stats.setText(t));
+    private String statsText() {
+        String note = lastNote;
+        return "Requests: " + probes.get() + " | Existing: " + existing.get() + " | Unprotected: " + findings.get()
+                + " | Failed: " + failures.get() + (note.isEmpty() ? "" : " | " + note);
     }
 
-    private void log(String s) { api.logging().logToOutput(NAME + ": " + s); }
+    /** A map that stopped before it finished is reported in the tab, not only in the output log. */
+    private void endedEarly(String area, StopMapping stop) {
+        lastNote = "map of " + area + " incomplete: " + stop.getMessage();
+        log("map of " + area + " ended early: " + stop.getMessage() + " (children after this point were not requested).");
+        updateStats();
+    }
+
+    private void updateStats() {
+        JLabel l = stats;
+        if (l == null) return;
+        String t = statsText();
+        Ui.later(() -> l.setText(t));
+    }
+
+    private void log(String s) { api.logging().logToOutput(TAB + ": " + s); }
 
     private static String sw(Throwable t) {
         java.io.StringWriter w = new java.io.StringWriter();
@@ -602,12 +825,13 @@ public class ForbiddenMapperExtension implements BurpExtension {
             if (sel.isEmpty()) return List.of();
             JMenuItem map = new JMenuItem("ForbiddenMapper: map the area behind this path (" + sel.size() + ")");
             map.addActionListener(e -> {
-                Settings s = snapshot();
-                for (HttpRequestResponse rr : sel) Workers.run(api, pool, () -> map(rr, s));
+                // Runs on the EDT: capture every setting here, the worker threads never touch Swing components.
+                Settings s = customWords == null ? current : snapshot();
+                for (HttpRequestResponse rr : sel) Workers.run(api, pool, () -> mapFromMenu(rr, s));
             });
             JMenuItem one = new JMenuItem("ForbiddenMapper: classify this path (exists / absent)");
             one.addActionListener(e -> {
-                Settings s = snapshot();
+                Settings s = customWords == null ? current : snapshot();
                 for (HttpRequestResponse rr : sel) Workers.run(api, pool, () -> classifyOne(rr, s));
             });
             return List.of(map, one);
